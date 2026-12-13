@@ -3912,3 +3912,91 @@ fn an_absurd_level_count_refuses_as_a_bad_count_not_as_a_short_body() {
         .iter()
         .any(|l| l.starts_with("dual_plane_levels_over_cap")));
 }
+
+/// Build an authored compute descriptor with slot/mode records, using the
+/// same offset bases as the compact descriptor sent by the Ventura control.
+fn buffer_hint_descriptor(entries: &[(u32, u32)]) -> Vec<u8> {
+    fn field(bytes: &mut Vec<u8>, tag: u8, value: u32) {
+        bytes.extend([tag, 4]);
+        bytes.extend(value.to_le_bytes());
+    }
+
+    let mut bytes = vec![0; SERIALIZER_OBJECT_FIRST_TLVS];
+    bytes.push(if entries.is_empty() { 1 } else { 2 });
+    field(&mut bytes, PIPELINE_TAG_KERNEL_FUNC, 9);
+    if !entries.is_empty() {
+        let relative = (bytes.len() + 6 - SERIALIZER_OBJECT_FIRST_TLVS) as u32;
+        field(&mut bytes, 6, relative);
+        bytes.extend((entries.len() as u32).to_le_bytes());
+        for index in 0..entries.len() {
+            let offset = 4 + 4 * entries.len() + 13 * index;
+            bytes.extend((offset as u32).to_le_bytes());
+        }
+        for &(slot, mode) in entries {
+            bytes.push(2);
+            field(&mut bytes, 0, slot);
+            field(&mut bytes, 1, mode);
+        }
+    }
+    let len = bytes.len() as u32;
+    st32(&mut bytes, SERIALIZER_OBJECT_COMPUTE_PIPELINE);
+    st32(&mut bytes[4..], len);
+    st32(&mut bytes[12..], len - SERIALIZER_OBJECT_FIRST_TLVS as u32);
+    bytes
+}
+
+#[test]
+fn compute_buffer_hints_preserve_kernel_and_stage_input() {
+    for entries in [&[][..], &[(0, 2)][..], &[(0, 2), (3, 1)][..]] {
+        let decoded = decode_compute_pipeline_descriptor(&buffer_hint_descriptor(entries))
+            .expect("buffer mutability hints must preserve a valid compute pipeline");
+        assert_eq!(decoded.kernel_func_ref, 9);
+        assert!(decoded.stage_input.is_none());
+    }
+}
+
+#[test]
+fn compute_buffer_hints_reject_invalid_records() {
+    for entries in [&[(31, 2)][..], &[(0, 3)][..], &[(3, 2), (3, 1)][..]] {
+        assert!(decode_compute_pipeline_descriptor(&buffer_hint_descriptor(entries)).is_err());
+    }
+    let mut bytes = buffer_hint_descriptor(&[(3, 2)]);
+    let offset = SERIALIZER_OBJECT_FIRST_TLVS + 13 + 4;
+    st32(&mut bytes[offset..], 0); // Entry would overlap its offset table.
+    assert!(decode_compute_pipeline_descriptor(&bytes).is_err());
+}
+
+#[test]
+fn compute_buffer_hints_coexist_with_explicit_stage_input() {
+    let base = macos12_shaped_compute_pipeline(9, 2, 3);
+    let expected = decode_compute_pipeline_descriptor(&base).unwrap();
+    let first = SERIALIZER_OBJECT_FIRST_TLVS;
+    let stage = first + ld32(&base[first + 3..]) as usize;
+    let hints = buffer_hint_descriptor(&[(0, 2), (3, 1)]);
+    let hints = &hints[first + 13..];
+
+    for hints_first in [false, true] {
+        let mut bytes = base[..stage].to_vec();
+        bytes[first] = 3;
+        let extra_tag = first + 13;
+        bytes.splice(extra_tag..extra_tag, [6, 4, 0, 0, 0, 0, 0, 0]);
+        let start = bytes.len();
+        let (stage_at, hints_at) = if hints_first {
+            bytes.extend_from_slice(hints);
+            bytes.extend_from_slice(&base[stage..]);
+            (start + hints.len(), start)
+        } else {
+            bytes.extend_from_slice(&base[stage..]);
+            bytes.extend_from_slice(hints);
+            (start, start + base.len() - stage)
+        };
+        st32(&mut bytes[first + 3..], (stage_at - first) as u32);
+        st32(&mut bytes[extra_tag + 2..], (hints_at - first) as u32);
+        let len = bytes.len() as u32;
+        st32(&mut bytes[4..], len);
+        st32(&mut bytes[12..], len - first as u32);
+        let result = decode_compute_pipeline_descriptor(&bytes).unwrap();
+        assert_eq!(result.kernel_func_ref, expected.kernel_func_ref);
+        assert_eq!(result.stage_input, expected.stage_input);
+    }
+}
