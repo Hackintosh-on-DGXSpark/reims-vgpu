@@ -2994,13 +2994,14 @@ const MESH_PIPELINE_TAGS_CONSUMED: [u8; 5] = [
 /// Tags [`decode_compute_pipeline_descriptor`] reads out of a compute
 /// pipeline's own compact-TLV block.
 ///
-/// Two. Listed apart from its render sibling rather than merged into a union,
+/// Listed apart from its render sibling rather than merged into a union,
 /// because a union would report a render tag as *consumed* on a compute
 /// pipeline that has no reader for it — an instrument built to find unread
 /// fields must not hide one behind a tag its other caller reads.
-const COMPUTE_PIPELINE_TAGS_CONSUMED: [u8; 2] = [
+const COMPUTE_PIPELINE_TAGS_CONSUMED: [u8; 3] = [
     PIPELINE_TAG_KERNEL_FUNC,
     PIPELINE_TAG_COMPUTE_STAGE_INPUT_OFFSET,
+    COMPUTE_PIPELINE_TAG_BUFFER_MUTABILITY,
 ];
 
 /// `MTLRenderPipelineDescriptor.label`, a four-byte reference into the record's
@@ -3012,6 +3013,8 @@ const COMPUTE_PIPELINE_TAGS_CONSUMED: [u8; 2] = [
 /// different properties. Declared separately for that reason — sharing the
 /// constant would say the two are one property.
 const RENDER_PIPELINE_TAG_LABEL: u8 = 0x00;
+/// Offset from the first compact record to the buffer descriptor array.
+const COMPUTE_PIPELINE_TAG_BUFFER_MUTABILITY: u8 = 0x06;
 /// `MTLComputePipelineDescriptor.threadGroupSizeIsMultipleOfThreadExecutionWidth`,
 /// a `BOOL` widened to four bytes.
 const COMPUTE_PIPELINE_TAG_THREADGROUP_MULTIPLE: u8 = 0x01;
@@ -5018,6 +5021,64 @@ pub fn parse_compute_stage_input_block(
     Ok(Some(out))
 }
 
+/// Explicit buffer mutability is an optimization hint. Validate its compact
+/// records and keep their bytes out of the legacy stage-input decoder.
+fn compute_mutability_section(
+    bytes: &[u8],
+    fields: &[CompactTlv],
+    header_end: usize,
+) -> Result<Option<std::ops::Range<usize>>, DecodeStatus> {
+    let invalid = DecodeStatus::ErrUnsupported("res_compute_buffer_mutability");
+    let mut hints = fields
+        .iter()
+        .filter(|f| f.tag == COMPUTE_PIPELINE_TAG_BUFFER_MUTABILITY);
+    let Some(hint) = hints.next() else {
+        return Ok(None);
+    };
+    if hint.length != 4 || hints.next().is_some() {
+        return Err(invalid);
+    }
+    let start = SERIALIZER_OBJECT_FIRST_TLVS
+        .checked_add(hint.value_u32 as usize)
+        .ok_or(invalid)?;
+    if start < header_end {
+        return Err(invalid);
+    }
+    let section = bytes.get(start..).ok_or(invalid)?;
+    let count = ld32(section.get(..4).ok_or(invalid)?) as usize;
+    // Metal exposes buffer argument indices 0 through 30.
+    if count > 31 {
+        return Err(invalid);
+    }
+    let table_end = 4 + count * 4;
+    let offsets = section.get(4..table_end).ok_or(invalid)?;
+    let mut seen_slots = 0u32;
+    let mut spans = Vec::with_capacity(count);
+    for word in offsets.chunks_exact(4) {
+        let offset = ld32(word) as usize;
+        if offset < table_end {
+            return Err(invalid);
+        }
+        let (record, used) = decode_compact_tlv_record(section, offset)?;
+        if record.len() != 2 || record.iter().any(|f| f.length != 4) {
+            return Err(invalid);
+        }
+        let slot = compact_tlv_u32(&record, 0).ok_or(invalid)?;
+        let mode = compact_tlv_u32(&record, 1).ok_or(invalid)?;
+        if slot >= 31 || mode > 2 || seen_slots & (1 << slot) != 0 {
+            return Err(invalid);
+        }
+        seen_slots |= 1 << slot;
+        spans.push((offset, offset + used));
+    }
+    spans.sort_unstable();
+    if spans.windows(2).any(|pair| pair[0].1 > pair[1].0) {
+        return Err(invalid);
+    }
+    let end = spans.last().map_or(table_end, |span| span.1);
+    Ok(Some(start..start + end))
+}
+
 /// Decode serializer-object compute pipeline (`objType=0x0b`): kernel TLV + optional stage-input.
 pub fn decode_compute_pipeline_descriptor(
     bytes: &[u8],
@@ -5049,9 +5110,28 @@ pub fn decode_compute_pipeline_descriptor(
     // `PIPELINE_TAG_COMPUTE_STAGE_INPUT_OFFSET`. The inferring path below stays
     // for the bit-packed encoding, which no x86 rail produces and which this tag
     // therefore does not replace.
+    let header_end = SERIALIZER_OBJECT_FIRST_TLVS + consumed;
+    let hints = compute_mutability_section(bytes, &fields, header_end)?;
     let stage_input = match compact_tlv_u32(&fields, PIPELINE_TAG_COMPUTE_STAGE_INPUT_OFFSET) {
-        Some(off) => parse_compute_stage_input_section(bytes, off)?,
-        None => parse_compute_stage_input_block(bytes, SERIALIZER_OBJECT_FIRST_TLVS + consumed)?,
+        Some(off) => {
+            let at = SERIALIZER_OBJECT_FIRST_TLVS.saturating_add(off as usize);
+            match hints {
+                Some(ref span) if span.contains(&at) => {
+                    return Err(DecodeStatus::ErrUnsupported("res_compute_buffer_mutability"));
+                }
+                Some(ref span) if at < span.start => {
+                    parse_compute_stage_input_section(&bytes[..span.start], off)?
+                }
+                _ => parse_compute_stage_input_section(bytes, off)?,
+            }
+        }
+        None => match hints {
+            Some(span) => match parse_compute_stage_input_block(&bytes[..span.start], header_end)? {
+                Some(stage) => Some(stage),
+                None => parse_compute_stage_input_block(bytes, span.end)?,
+            },
+            None => parse_compute_stage_input_block(bytes, header_end)?,
+        },
     };
     Ok(ComputePipelineDescriptor {
         kernel_func_ref: compact_tlv_u32(&fields, PIPELINE_TAG_KERNEL_FUNC).unwrap_or(0),
